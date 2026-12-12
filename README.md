@@ -12,6 +12,10 @@ vpnctl mode              # show all seven WARP modes
 vpnctl inspect           # read local connectivity settings
 ```
 
+![WARP modes, Network Inspector, live monitor, disconnect and connect](docs/vpnctl.gif)
+
+Recorded in a real terminal against vpnctl's local test fixture. No connection on the recording machine was changed.
+
 The first row controls the displayed connection. **WARP mode**, **Providers**,
 **Network Inspector**, and **Live monitor** use the same terminal interface.
 The interface adapts to the terminal's foreground and background. Resize
@@ -23,7 +27,7 @@ the window to switch between a detail pane and a stacked layout.
 | Enter | Open or use the focused item |
 | Right | Open a subpage or advance the inspector section |
 | Esc or Left | Go back, or cancel a confirmation |
-| Tab / Shift+Tab | Switch inspector sections |
+| Tab / Shift+Tab | Switch Network Inspector sections |
 | Page Up / Page Down, Home / End | Scroll or jump within the current view |
 | `[` / `]` | Scroll the wide detail pane when it is longer than the window |
 | `r` | Refresh local readings |

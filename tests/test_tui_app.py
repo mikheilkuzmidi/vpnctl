@@ -154,9 +154,9 @@ def test_active_mode_has_two_steps_and_rechecks_the_original_session(environment
     app.refresh()
     app._finish()
     app.open("mode", "WARP mode")
-    assert app.view().items[app.page.index].tag == "Current / Next"
+    assert app.view().items[app.page.index].tag == "Active · next"
     key(app, "down")
-    assert "Current / Next  Traffic and DNS (UDP)" in app.view().subtitle
+    assert "Active now and for the next connection: Traffic and DNS (UDP)." in app.view().subtitle
     key(app, "enter")
     assert app.page.name == "confirm"
     backend.active = ""

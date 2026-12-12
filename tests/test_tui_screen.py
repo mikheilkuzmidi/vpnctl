@@ -53,9 +53,13 @@ def test_terminal_data_cannot_smuggle_control_sequences():
     assert "abc xyz 中" in output
 
 
-def test_focused_row_is_reverse_video_or_text_in_plain_terminals():
+def test_focused_row_has_an_accent_marker_or_text_in_plain_terminals():
     view = View("Connection", items=[Item("Connect"), Item("Setup")])
-    assert any("reverse" in str(span.style) for line in layout(view, 80, 24).lines for span in line.spans)
+    lines = layout(view, 80, 24).lines
+    focused = next(line for line in lines if line.plain.lstrip().startswith(">"))
+    assert focused.plain.lstrip().startswith("> Connect")
+    assert any("bold" in str(span.style) for span in focused.spans)
+    assert not any("reverse" in str(span.style) for line in lines for span in line.spans)
     assert any(line.plain.lstrip().startswith("* Connect") for line in layout(view, 80, 24, plain=True).lines)
 
 

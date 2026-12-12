@@ -134,6 +134,8 @@ class View:
     tab: int = 0
     field_text: str | None = None
     field_cursor: int = 0
+    status_tone: str = ""
+    path: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -162,26 +164,114 @@ def _join(left: Text, right: Text, width: int) -> Text:
     return left + Text(" " * gap) + right
 
 
+ACCENT = "magenta"
+_TONES = {
+    "ok": "green", "warn": "yellow", "error": "red", "accent": ACCENT, "muted": "dim",
+}
+# Tags and states read by meaning: what is working, what needs attention, what failed.
+_TAG_WORDS = (
+    (("fail", "error", "unreachable", "mismatch", "blocked", "not found", "could not", "cannot",
+      "denied", "invalid", "refused", "rejected", "unsupported"), "error"),
+    (("needs", "pending confirmation", "expired", "stale", "partial", "inconclusive", "warning"), "warn"),
+    (("disconnected", "canceled", "cancelled", "paused"), "muted"),
+    (("active", "connected", "verified", "ok", "available", "complete"), "ok"),
+    (("selected", "next", "saved"), "accent"),
+    (("unavailable", "observed", "configured", "pending", "inactive", "off"), "muted"),
+)
+
+
+def tone_of(text: str) -> str:
+    lowered = safe(text).lower()
+    if lowered.startswith("un") and "unavailable" in lowered:
+        return "muted"
+    for words, tone in _TAG_WORDS:
+        if any(word in lowered for word in words):
+            return tone
+    return "muted"
+
+
+def _style(tone: str) -> str:
+    return _TONES.get(tone, "")
+
+
+def _seq(*parts: tuple[str, str]) -> Text:
+    """Join styled parts as spans. Text(a, style) + Text(b) would style b as well."""
+    text = Text()
+    for value, style in parts:
+        text.append(value, style or None)
+    return text
+
+
 def _tag_fits(item: Item, width: int) -> bool:
     return bool(item.tag and cell_len(safe(item.title)) + cell_len(safe(item.tag)) + 7 <= width)
 
 
 def _item(item: Item, width: int, selected: bool, plain: bool) -> Text:
-    prefix = "* " if plain and selected else "  "
-    style = "reverse bold" if selected and not plain else "bold" if selected else "dim" if not item.enabled else ""
-    tag = Text(safe(item.tag), "dim" if not selected else "")
+    marker = ("* " if selected else "  ") if plain else ("> " if selected else "  ")
+    title_style = "bold" if selected else "dim" if not item.enabled else ""
+    tag = Text(safe(item.tag), "" if plain else _style(tone_of(item.tag)))
+    head = _seq((marker, f"bold {ACCENT}" if selected and not plain else ""), (safe(item.title), title_style))
     if _tag_fits(item, width):
-        left = _fit(prefix + safe(item.title), width - tag.cell_len - 3)
-        padded = _join(left, tag, width - 1) + Text(" ")
-    else:
-        padded = _fit(prefix + safe(item.title), width - 1)
-        padded.pad_right(max(0, width - padded.cell_len))
-    padded.stylize_before(style)
+        left = _fit(head, width - tag.cell_len - 3)
+        return _join(left, tag, width - 1) + Text(" ")
+    padded = _fit(head, width - 1)
+    padded.pad_right(max(0, width - padded.cell_len))
     return padded
 
 
+_PRIORITY = {"q": -1, "Enter": 0, "Esc": 0, "?": 1, "Tab": 1, "y": 1, "Ctrl+U": 2,
+             "Up/Dn": 2, "r": 3, "PgUp/PgDn": 4}
+
+
+def _footer(keys: tuple[tuple[str, str], ...], size: int) -> Text:
+    """Key hints in their order, dropping whole pairs by importance until they fit."""
+    pairs = [(key, label, _PRIORITY.get(key, 2), n) for n, (key, label) in enumerate(keys)]
+
+    def build(chosen) -> Text:
+        line = Text()
+        for key, label, _, _ in chosen:
+            if line:
+                line.append("   ")
+            line.append(key)
+            if label:
+                line.append(" " + label, "dim")
+        return line
+
+    while pairs and build(pairs).cell_len > size:
+        pairs.remove(max(pairs, key=lambda pair: (pair[2], pair[3])))
+    return build(pairs)
+
+
+def _connection_path(path: tuple[str, str], size: int) -> Text | None:
+    """A small picture of the route: Mac, provider, internet. Broken when not connected."""
+    state, provider = path
+    link = 10 if size >= 70 else 6
+    if size < 2 * link + cell_len(provider) + 24:
+        return None
+    joined = state in ("connected", "active")
+    waiting = state in ("connecting", "checking")
+    line_style = "green" if joined else "yellow" if waiting else "dim"
+    if joined:
+        segment = Text("o" + "─" * link + "o", line_style)
+    else:
+        half = (link - 2) // 2
+        segment = Text("o" + "─" * half + "  " + "─" * (link - 2 - half) + "o", line_style)
+    text = _seq(("Mac  ", "dim"))
+    text.append_text(segment)
+    text.append("  ")
+    text.append(safe(provider), "bold" if joined else None)
+    text.append("  ")
+    text.append_text(segment.copy())
+    text.append("  Internet", "dim")
+    return text
+
+
 def layout(view: View, columns: int, height: int, *, plain: bool = False) -> Frame:
-    """Fit the whole frame in terminal cells, including the last row."""
+    """
+    Fit the whole frame in terminal cells. The header is pinned to the top and the
+    notice, rule and key hints to the bottom, so moving between pages never moves
+    them. The body fills exactly the rows between.
+    """
     width = max(1, columns - 1)  # avoid delayed wrap in the last column
     height = max(1, height)
     margin = 2 if width >= 72 else 1 if width >= 12 else 0
@@ -189,10 +279,13 @@ def layout(view: View, columns: int, height: int, *, plain: bool = False) -> Fra
     if size < 2 or height == 1:
         return Frame((_fit("vpnctl", width),))
     console = Console(width=size)
-    caption = Text("vpnctl", "bold")
+    rule = ("-" if plain else "─") * size
+
+    caption = _seq(("vpnctl", "bold"))
     if view.page:
-        caption += Text("   /   ", "dim") + Text(safe(view.page))
-    status = Text(safe(view.status), "bold")
+        caption.append("  ·  ", "dim")
+        caption.append(safe(view.page))
+    status = Text(safe(view.status), "bold" if plain else f"bold {_style(view.status_tone)}".strip())
     header = [_join(caption, status, size)
               if status and caption.cell_len + status.cell_len + 3 <= size
               else _fit(caption, size)]
@@ -200,17 +293,22 @@ def layout(view: View, columns: int, height: int, *, plain: bool = False) -> Fra
         header.append(_fit(status, size))
     if view.context and height >= 9:
         header.append(_fit(view.context, size, "dim"))
+    if view.path and height >= 16 and not plain:
+        picture = _connection_path(view.path, size)
+        if picture is not None:
+            header.append(_fit(picture, size))
     if height >= 8:
-        header.append(Text(("-" if plain else "─") * size, "dim"))
+        header.append(Text(rule, "dim"))
     if view.tabs and height >= 10:
         tabs = Text()
         for index, name in enumerate(view.tabs):
             if index:
-                tabs.append("  ")
-            tabs.append(" " + safe(name) + " ", "reverse bold" if index == view.tab else "dim")
+                tabs.append("   ")
+            active = index == view.tab
+            tabs.append(safe(name), ("reverse bold" if plain else f"bold {ACCENT}") if active else "dim")
         if tabs.cell_len > size:
-            tabs = _fit("Section  " + view.tabs[view.tab], size, "bold")
-        header.append(tabs)
+            tabs = _seq(("Section  ", "dim"), (view.tabs[view.tab], "bold" if plain else f"bold {ACCENT}"))
+        header.append(_fit(tabs, size))
     if view.subtitle and height >= 11:
         subtitle = _wrap((view.subtitle,), size, console)[:2]
         for line in subtitle:
@@ -219,23 +317,15 @@ def layout(view: View, columns: int, height: int, *, plain: bool = False) -> Fra
     if height >= 15:
         header.append(Text())
 
-    footer = Text()
-    for item, label in view.keys:
-        if size < 72 and item not in ("Enter", "Esc", "Tab", "?"):
-            label = ""
-        key = Text(item, "bold") + (Text(" " + label, "dim") if label else Text())
-        if footer.cell_len + key.cell_len + (2 if footer else 0) > size:
-            continue
-        if footer:
-            footer.append("  ")
-        footer += key
-    if not footer and view.keys:
-        footer = _fit(view.keys[0][0], size, "bold")
-    tail = [footer] if footer else []
+    footer = _footer(view.keys, size)
+    tail = [footer] if footer.cell_len else []
     if tail and height >= 13:
-        tail.insert(0, Text(("-" if plain else "─") * size, "dim"))
-    if view.notice and height >= 7:
-        tail.insert(0, _fit(view.notice, size, "bold"))
+        tail.insert(0, Text(rule, "dim"))
+    if height >= 7:
+        # The notice row is always reserved, so a message never pushes the footer.
+        tone = tone_of(view.notice) if view.notice else ""
+        notice_style = "bold" if plain or tone in ("muted", "") else f"bold {_style(tone)}"
+        tail.insert(0, _fit(view.notice, size, notice_style) if view.notice else Text())
     if height == 2 and tail:
         return Frame(tuple(_fit(Text(" " * margin) + row, width) for row in (header[0], *tail[-1:])))
     if len(header) + len(tail) >= height:
@@ -251,11 +341,13 @@ def layout(view: View, columns: int, height: int, *, plain: bool = False) -> Fra
         selected = view.items[index]
         wide = size >= 73 and available >= 5
         widest = max(cell_len(safe(item.title)) for item in view.items)
-        label_width = min(41, max(25, size * 42 // 100, widest + 3)) if wide else size
+        widest_tag = max((cell_len(safe(item.tag)) for item in view.items), default=0)
+        wanted = widest + (widest_tag + 7 if widest_tag else 3)
+        label_width = min(48, max(25, size * 42 // 100, wanted)) if wide else size
         detail_width = max(1, size - label_width - (5 if wide else 0))
-        detail_limit = 0
         if wide:
-            detail = [Text(safe(selected.tag), "bold"), Text()] if selected.tag and not _tag_fits(selected, label_width) else []
+            detail = [Text(safe(selected.tag), f"bold {_style(tone_of(selected.tag))}".strip()), Text()] \
+                if selected.tag and not _tag_fits(selected, label_width) else []
             if selected.summary:
                 detail += _wrap((selected.summary,), detail_width, console)
             if selected.details:
@@ -266,14 +358,26 @@ def layout(view: View, columns: int, height: int, *, plain: bool = False) -> Fra
             start = min(view.detail_scroll, detail_limit)
             detail = detail[start:start + available]
         else:
-            detail = _wrap(((selected.summary,) if selected.summary else ()) + selected.details[:1],
-                           size - 2, console)
-            detail = detail[:min(3, available // 3)] if available >= 4 else []
+            # The list comes first. Detail only takes rows the list does not need,
+            # and only whole paragraphs, so a sentence is never cut in half.
+            spare = min(3, available - len(view.items) - 1)
+            detail = []
+            for paragraph in ((selected.summary,) if selected.summary else ()) + selected.details[:1]:
+                lines = _wrap((paragraph,), size - 2, console)
+                if len(detail) + len(lines) > spare:
+                    break
+                detail += lines
         reserve = (len(detail) + 1) if detail and not wide else 0
         page_size = max(1, available - reserve)
+        overflow = len(view.items) > page_size
+        if overflow and page_size > 1:
+            page_size -= 1  # one row states the position
         start_index = min(max(index - page_size + 1, 0), max(0, len(view.items) - page_size))
         visible = view.items[start_index:start_index + page_size]
         left = [_item(item, label_width, index == start_index + at, plain) for at, item in enumerate(visible)]
+        if overflow:
+            position = f"{start_index + 1}-{start_index + len(visible)} of {len(view.items)}"
+            left.append(Text(position.rjust(label_width - 1), "dim") + Text(" "))
         if wide:
             for at in range(max(len(detail), len(left))):
                 listing = left[at] if at < len(left) else Text(" " * label_width)
@@ -292,14 +396,18 @@ def layout(view: View, columns: int, height: int, *, plain: bool = False) -> Fra
             while left and cell_len(left) > max(0, size - 5):
                 left = left[1:]
             visible_cursor = Text((field[cursor:cursor+1] or " "), "reverse" if not plain else "bold")
-            wrapped = [_fit(Text("  ") + Text(left) + visible_cursor + Text(field[cursor+1:]), size),
-                       Text(), *wrapped]
+            entry = _seq(("path  ", "dim"), (left, ""))
+            entry.append_text(visible_cursor)
+            entry.append(field[cursor+1:])
+            if not field:
+                entry += Text(" ~/Downloads/wg0.conf", "dim")
+            wrapped = [_fit(entry, size), Text(), *wrapped]
         scroll_limit = max(0, len(wrapped) - available)
         start = min(view.scroll, scroll_limit)
         body = wrapped[start:start+available]
-    if tail and body and len(header) + len(body) + len(tail) < height and height >= 12:
-        body.append(Text())  # one line of breathing room, no full-height padding
-    lines = [(_fit(Text(" " * margin) + row, width)) for row in (*header, *body[:available], *tail)]
+    body = body[:available]
+    body += [Text()] * (available - len(body))  # pin the footer to the bottom
+    lines = [(_fit(Text(" " * margin) + row, width)) for row in (*header, *body, *tail)]
     return Frame(tuple(lines[:height]), page_size, scroll_limit, detail_limit)
 
 
@@ -387,8 +495,10 @@ class Terminal:
             updates = ["\x1b[H\x1b[2J"] if resized else []
             for row in range(min(dimensions[1], max(len(lines), len(previous)))):
                 line = lines[row] if row < len(lines) else ""
-                if row >= len(previous) or previous[row] != line:
-                    updates += [f"\x1b[{row+1};1H", line, "\x1b[0m\x1b[K"]
+                earlier = previous[row] if row < len(previous) else ""
+                if line == earlier or (not line.strip() and not earlier.strip() and (resized or row < len(previous))):
+                    continue  # unchanged, or blank on a row that is already blank
+                updates += [f"\x1b[{row+1};1H", line, "\x1b[0m\x1b[K"]
             if updates:
                 self._write("".join(updates))
         self.frame, self.dimensions = lines, dimensions

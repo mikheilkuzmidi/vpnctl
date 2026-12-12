@@ -73,6 +73,18 @@ class Job:
     future: Future
     complete: Callable
     after_error: Callable | None = None
+    started: float = field(default_factory=time.monotonic)
+
+
+def _status_tone(status: str) -> str:
+    lowered = status.lower()
+    if any(word in lowered for word in ("error", "unavailable", "failed")):
+        return "error"
+    if any(word in lowered for word in ("connecting", "needed", "progress", "disconnecting")):
+        return "warn"
+    if any(word in lowered for word in ("connected", "active")):
+        return "ok" if "disconnected" not in lowered else "muted"
+    return "muted"
 
 
 class App:
@@ -299,8 +311,8 @@ class App:
         result = []
         for mode in MODES.values():
             available = mode.id in supported and not warp.get("locked")
-            tag = "Current / Next" if mode.id == active == selected else (
-                "Current" if mode.id == active else "Next" if mode.id == selected else ""
+            tag = "Active · next" if mode.id == active == selected else (
+                "Active" if mode.id == active else "Next" if mode.id == selected else ""
             )
             why = "Available in the installed client." if available else (
                 "Cloudflare controls this setting." if warp.get("locked") else "Unavailable in the installed client."
@@ -628,6 +640,16 @@ class App:
         self.terminal.discard_keys()
         self.text_page(entry.label, lines or ("Command completed.",))
 
+    def _path(self) -> tuple[str, str] | None:
+        if self.state is None:
+            return None
+        provider = self.state.get("active_provider") or self.state["provider"]
+        if provider == "wireguard":
+            value = self.state["wireguard"]["state"]
+        else:
+            value = self.state["warp"]["status"]
+        return value, _PROVIDER_NAMES[provider]
+
     def _status(self) -> tuple[str, str]:
         if self.state is None:
             return "State unavailable", ""
@@ -638,16 +660,16 @@ class App:
         if provider == "wireguard":
             value = self.state["wireguard"]["state"]
             if active and active != selected:
-                label += "   /   Next  " + _PROVIDER_NAMES[selected]
+                label += "  ·  next " + _PROVIDER_NAMES[selected]
             return {"missing": "Profile needed", "unknown": "State unavailable"}.get(value, value.capitalize()), label
         warp = self.state["warp"]
         mode = MODES.get(warp["mode"] if active else self.state["selected_mode"])
         if mode:
-            label += "   /   " + (mode.name if active else "Next  " + mode.name)
+            label += "  ·  " + (mode.name if active else "next " + mode.name)
         if active and mode and mode.traffic != "none" and warp["protocol"]:
-            label += "   /   " + warp["protocol"]
+            label += "  ·  " + warp["protocol"]
         if active and selected != active:
-            label += "   /   Next  " + _PROVIDER_NAMES[selected]
+            label += "  ·  next " + _PROVIDER_NAMES[selected]
         status = {"missing": "WARP unavailable", "unknown": "State unavailable", "error": "WARP error"}.get(
             warp["status"], warp["status"].capitalize()
         )
@@ -695,20 +717,20 @@ class App:
             current = MODES.get(warp["mode"]) if warp["status"] == "connected" else None
             upcoming = MODES.get(self.state["selected_mode"])
             if current and current == upcoming:
-                sub = f"Current / Next  {current.name}"
+                sub = f"Active now and for the next connection: {current.name}."
             else:
-                sub = (f"Current  {current.name if current else 'Inactive'}   /   "
-                       f"Next  {upcoming.name if upcoming else 'Unavailable'}")
+                sub = (f"Active now: {current.name if current else 'none'}.  "
+                       f"Next connection: {upcoming.name if upcoming else 'unavailable'}.")
             if self.state["active_provider"] == "warp":
                 context = _PROVIDER_NAMES["warp"]
                 if current and current.traffic != "none" and warp["protocol"]:
-                    context += "   /   " + warp["protocol"]
+                    context += "  ·  " + warp["protocol"]
         back_key = ("Esc", "back")
         general = (("r", "refresh"), ("?", "help"), ("q", "quit"))
         if page.name == "edit":
             keys = (("Enter", "save"), ("Esc", "cancel"), ("Ctrl+U", "clear"))
         elif page.name == "confirm":
-            keys = (("Enter", "choose"), ("y", "select action"), ("Esc", "cancel"), ("?", "help"))
+            keys = (("Enter", "choose"), ("y", "yes"), ("Esc", "cancel"), ("?", "help"))
         elif page.name in ("text", "help"):
             keys = (("Up/Dn", "scroll"), ("PgUp/PgDn", "page"), back_key, ("q", "quit"))
         else:
@@ -717,8 +739,11 @@ class App:
             keys = (("Up/Dn", "move"), ("Enter", "details" if evidence else "select")) + (
                 (("Tab", "section"),) if page.name == "inspector" else ()
             ) + ((back_key,) if len(self.pages) > 1 else ()) + general
+        notice = self.notice
         if self.job:
             keys = (("q", "quit after readback"),) if page.name != "edit" else keys
+            elapsed = int(time.monotonic() - self.job.started)
+            notice = self.job.label + (f"  {elapsed} s" if elapsed >= 1 else "")
         breadcrumb = " / ".join(p.title for p in self.pages[1:]) or page.title
         if len(self.pages) >= 4:
             breadcrumb = " / ".join([self.pages[1].title, page.title])
@@ -726,7 +751,8 @@ class App:
         return View(
             page=breadcrumb, status=status, context=context, subtitle=sub, items=items, body=body,
             selected=page.index, scroll=page.scroll, detail_scroll=page.detail_scroll,
-            notice=self.job.label if self.job else self.notice, keys=keys,
+            notice=notice, keys=keys, status_tone=_status_tone(status),
+            path=self._path() if page.name == "home" else None,
             tabs=tuple(_SECTIONS) if page.name == "inspector" else (), tab=page.tab,
             field_text=page.text if page.name == "edit" else None, field_cursor=page.cursor,
         )
