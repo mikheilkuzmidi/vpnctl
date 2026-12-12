@@ -104,7 +104,7 @@ def test_the_detail_text_carries_live_facts():
     connect = entries[0]
     assert "warp-wireguard" in connect.detail
     assert "password" in connect.detail
-    status = next(e for e in entries if e.label == "Status")
+    status = next(e for e in walk(entries) if e.label == "Status")
     assert "wstunnel" in status.detail
 
 

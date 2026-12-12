@@ -28,6 +28,8 @@ problem is gone.
 
 from __future__ import annotations
 
+import os
+import select as input_ready
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -46,6 +48,7 @@ LEFT = "left"
 ENTER = "enter"
 QUIT = "quit"
 OTHER = "other"
+REFRESH = "refresh"
 
 #: Returned by select() when the user asked to go up a level rather than
 #: choosing anything. Distinct from None, which means quit entirely.
@@ -147,15 +150,25 @@ def raw_mode():
 
 def read_key() -> str:
     """Block for one keypress and return one of the constants above."""
-    ch = sys.stdin.read(1)
+    if sys.stdin.isatty():
+        fd = sys.stdin.fileno()
+        read = lambda: os.read(fd, 1).decode("ascii", "replace")
+    else:
+        fd = None
+        read = lambda: sys.stdin.read(1)
+    ch = read()
+    if not ch:
+        return QUIT
 
     if ch == "\x1b":
         # An escape sequence, or a bare Escape. Arrows arrive as ESC [ A.
-        nxt = sys.stdin.read(1)
+        if fd is not None and not input_ready.select([fd], [], [], 0.06)[0]:
+            return QUIT
+        nxt = read()
         if nxt != "[":
             return QUIT
         return {"A": UP, "B": DOWN, "C": RIGHT, "D": LEFT}.get(
-            sys.stdin.read(1), OTHER
+            read(), OTHER
         )
 
     if ch in ("\r", "\n"):
@@ -170,6 +183,8 @@ def read_key() -> str:
         return RIGHT
     if ch in ("h", "H"):
         return LEFT
+    if ch in ("r", "R"):
+        return REFRESH
     return OTHER
 
 
@@ -194,7 +209,7 @@ def _list_column(
             if room > 1 and len(label) > room:
                 label = label[: room - 1] + "\u2026"
         body.append("  ")
-        body.append("> " if selected else "  ", style="cyan" if selected else "")
+        body.append("> " if selected else "  ", style="bold" if selected else "")
         body.append(label, style="bold" if selected else "")
         if marker:
             # A marker to the right of the label, so a submenu is visibly a
@@ -308,6 +323,31 @@ def render(
     layout.keys(console, footer or _default_footer(entries, allow_back))
 
 
+def render_compact(
+    console: Console, title: str, entries: list[MenuEntry], index: int, *,
+    status: str = "", allow_back: bool = False, refresh: bool = False,
+) -> None:
+    """An unboxed menu that uses the user's terminal colors."""
+    from vpnctl.render import keys
+
+    console.clear()
+    console.print(Text(title, style="bold"))
+    if status:
+        console.print(Text(status))
+    console.print()
+    console.print(_list_column(entries, index, console.width))
+    explanation = entries[index].hint or entries[index].explanation()
+    if explanation:
+        console.print()
+        for line in _wrap(console, Text(explanation), max(12, min(76, console.width - 4))):
+            console.print(Text("  ") + line)
+    console.print()
+    bindings = _default_footer(entries, allow_back)
+    if refresh:
+        bindings.insert(-1, ("r", "refresh"))
+    keys(console, bindings)
+
+
 def _default_footer(
     entries: list[MenuEntry], allow_back: bool = False
 ) -> list[tuple[str, str]]:
@@ -335,6 +375,8 @@ def select(
     subtitle: str = "",
     status: str = "",
     allow_back: bool = False,
+    compact: bool = False,
+    refresh: bool = False,
 ) -> Union[int, str, None]:
     """Show a single-select list and return the chosen index.
 
@@ -349,14 +391,11 @@ def select(
 
     index = 0
     while True:
-        render(
-            console,
-            title,
-            entries,
-            index,
-            status=status or subtitle,
-            allow_back=allow_back,
-        )
+        options = {"status": status or subtitle, "allow_back": allow_back}
+        if compact:
+            render_compact(console, title, entries, index, **options, refresh=refresh)
+        else:
+            render(console, title, entries, index, **options)
 
         key = read_key()
         if key == UP:
@@ -374,6 +413,8 @@ def select(
         elif key == LEFT:
             if allow_back:
                 return BACK
+        elif key == REFRESH and refresh:
+            return REFRESH
         elif key == QUIT:
             # q quits, from any depth. Returning BACK here meant three
             # levels down needed three presses, while the footer promised

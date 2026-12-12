@@ -1,20 +1,4 @@
-"""Cloudflare WARP over plain WireGuard.
-
-This is the provider that makes vpnctl work out of the box. WARP's free tier
-takes no account and no payment, and its device API hands out ordinary
-WireGuard parameters, so the tunnel is brought up by the same wg-quick that
-the self-hosted provider uses. Nothing has to be installed beyond
-wireguard-tools, and in particular not the Cloudflare desktop client, which
-on macOS is a cask that needs an admin password before it will even land on
-disk.
-
-That is why this adapter no longer drives warp-cli. The MASQUE provider still
-does, because MASQUE is Cloudflare's own transport and has no standard client.
-
-The lifecycle is entirely WgCustomAdapter's: the only thing added here is
-where the parameters come from. prepare() registers once, caches the device,
-and fills them in.
-"""
+"""Legacy Cloudflare WireGuard using the device cached by explicit setup."""
 
 from __future__ import annotations
 
@@ -32,8 +16,7 @@ _PROVIDER_ID = "warp-wireguard"
 # device dynamically and the name is what status() has to find again.
 _INTERFACE = "warpwg"
 
-# 1.1.1.1 is WARP's own resolver and sits inside the tunnel, so DNS does not
-# leak to whatever the local network handed out.
+# Resolver requested in the legacy WireGuard configuration.
 _DNS = "1.1.1.1"
 
 
@@ -80,15 +63,9 @@ class WarpWireguardAdapter(WgCustomAdapter):
         return device
 
     def prepare(self) -> None:
-        """Register on first use, then check the tools are present.
-
-        Order matters: registering before the wg-quick check would make a
-        network call on a machine that cannot bring a tunnel up anyway. So
-        the keypair generation inside register() doubles as the check that wg
-        exists, and super().prepare() covers wg-quick.
-        """
-        if self._device is None:
-            self._apply(warp.load_or_register(self._device_path))
+        """Check local tools and use the registration created by setup."""
+        if self._device is None and self._load_cached() is None:
+            raise RuntimeError("Run vpnctl setup to opt in to legacy WARP registration.")
         super().prepare()
 
     def disconnect(self) -> None:
@@ -124,8 +101,7 @@ class WarpWireguardAdapter(WgCustomAdapter):
         result = super().doctor()
         if cached is None:
             result.hints.append(
-                "No WARP device registered yet. One is created automatically, "
-                "anonymously and for free, on the first connect."
+                "No WARP device registered yet. Choose the legacy WARP provider in vpnctl setup."
             )
         else:
             result.hints.append(

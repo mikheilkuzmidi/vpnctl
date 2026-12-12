@@ -7,6 +7,8 @@ Secrets (WireGuard private keys) live in separate files - never in config.toml.
 
 from __future__ import annotations
 
+import os
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -103,6 +105,9 @@ class WgCustomConfig:
     address: str = "10.8.0.2/32"
     dns: str = "1.1.1.1"
     allowed_ips: str = "0.0.0.0/0"
+    preshared_key_file: str = ""
+    keepalive: int = 25
+    mtu: int = 0
 
 
 @dataclass
@@ -156,13 +161,21 @@ def results_path() -> Path:
     return _RESULTS_FILE
 
 
-def _ensure_config_dir() -> None:
-    _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+def atomic_write(path: Path, value: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as file:
+            file.write(value)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def _write_default_config() -> None:
-    _ensure_config_dir()
-    _CONFIG_FILE.write_text(_DEFAULT_CONFIG)
+    atomic_write(_CONFIG_FILE, _DEFAULT_CONFIG)
 
 
 def _load_raw_config() -> dict:
@@ -172,8 +185,7 @@ def _load_raw_config() -> dict:
 
 
 def _save_raw_config(raw: dict) -> None:
-    _ensure_config_dir()
-    _CONFIG_FILE.write_text(toml_dumps(raw))
+    atomic_write(_CONFIG_FILE, toml_dumps(raw))
 
 
 class ConfigProblem(ValueError):
@@ -207,7 +219,7 @@ def _section(raw: dict, *path: str) -> dict:
     return node if isinstance(node, dict) else {}
 
 
-def load_config() -> Config:
+def load_config(*, create: bool = True) -> Config:
     """Load config from disk, creating defaults if absent.
 
     Never raises because of what the file contains. A field that cannot be
@@ -215,7 +227,7 @@ def load_config() -> Config:
     tool that can tell you about it rather than a traceback.
     """
     try:
-        raw = _load_raw_config()
+        raw = _load_raw_config() if create else tomllib.loads(_CONFIG_FILE.read_text())
     except Exception:
         # tomllib raises TOMLDecodeError, and a truncated or unreadable file
         # raises OSError. Either way there is nothing to read.
@@ -264,6 +276,9 @@ def load_config() -> Config:
         address=_coerce(custom_raw, "address", str, "10.8.0.2/32"),
         dns=_coerce(custom_raw, "dns", str, "1.1.1.1"),
         allowed_ips=_coerce(custom_raw, "allowed_ips", str, "0.0.0.0/0"),
+        preshared_key_file=_coerce(custom_raw, "preshared_key_file", str, ""),
+        keepalive=_coerce(custom_raw, "keepalive", int, 25),
+        mtu=_coerce(custom_raw, "mtu", int, 0),
     )
 
     riseup_raw = _section(providers_raw, "riseup")
@@ -327,6 +342,9 @@ def configure_wg_custom(
     address: str = "10.8.0.2/32",
     dns: str = "1.1.1.1",
     allowed_ips: str = "0.0.0.0/0",
+    preshared_key_file: str = "",
+    keepalive: int = 25,
+    mtu: int = 0,
 ) -> Path:
     """Enable and configure the self-hosted WireGuard provider."""
     raw = _load_raw_config()
@@ -342,6 +360,9 @@ def configure_wg_custom(
             "address": address,
             "dns": dns,
             "allowed_ips": allowed_ips,
+            "preshared_key_file": preshared_key_file,
+            "keepalive": keepalive,
+            "mtu": mtu,
         }
     )
     _save_raw_config(raw)

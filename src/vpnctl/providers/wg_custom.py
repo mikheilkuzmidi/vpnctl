@@ -13,7 +13,6 @@ from __future__ import annotations
 import shutil
 import stat
 import subprocess
-import tempfile
 import time
 import os
 import re
@@ -64,6 +63,8 @@ class WgCustomAdapter(ProviderAdapter):
         mtu: Optional[int] = None,
         private_key: Optional[str] = None,
         transport: Optional[Transport] = None,
+        preshared_key_file: str = "",
+        keepalive: int = 25,
     ) -> None:
         self._endpoint = endpoint
         self._public_key = public_key
@@ -81,6 +82,8 @@ class WgCustomAdapter(ProviderAdapter):
         # called, and whether an MTU has to be pinned.
         self._provider_id = provider_id
         self._mtu = mtu
+        self._keepalive = keepalive
+        self._preshared_key_file = Path(preshared_key_file).expanduser() if preshared_key_file else None
         self._private_key = private_key
         # True when the tunnel is described in the user's config file, false
         # when a subclass fetches it from a provider. Decides which of the
@@ -126,6 +129,12 @@ class WgCustomAdapter(ProviderAdapter):
         return self._dns
 
     def _build_conf(self, private_key: str, *, with_dns: bool = True) -> str:
+        fields = (private_key, self._address, self._dns, self._public_key,
+                  self._allowed_ips, self._endpoint, self._dial_endpoint or "")
+        if any(any(ord(char) < 32 or ord(char) == 127 for char in field) for field in fields):
+            raise RuntimeError("WireGuard configuration contains an invalid control character.")
+        if not 0 <= self._keepalive <= 65535 or self._mtu and not 576 <= self._mtu <= 65535:
+            raise RuntimeError("Invalid WireGuard MTU or keepalive.")
         conf = (
             "[Interface]\n"
             f"PrivateKey = {private_key}\n"
@@ -141,8 +150,16 @@ class WgCustomAdapter(ProviderAdapter):
             f"PublicKey = {self._public_key}\n"
             f"AllowedIPs = {self._allowed_ips}\n"
             f"Endpoint = {self._dial_endpoint or self._endpoint}\n"
-            "PersistentKeepalive = 25\n"
+            f"PersistentKeepalive = {self._keepalive}\n"
         )
+        if self._preshared_key_file:
+            from vpnctl.profile import _key
+
+            with self._preshared_key_file.open() as handle:
+                mode = os.fstat(handle.fileno()).st_mode
+                if not stat.S_ISREG(mode) or mode & 0o077:
+                    raise RuntimeError("The preshared key file requires private permissions.")
+                conf += f"PresharedKey = {_key(handle.read(128).strip())}\n"
         return conf
 
     def render_config(self, *, with_dns: bool = True) -> str:
@@ -169,7 +186,9 @@ class WgCustomAdapter(ProviderAdapter):
         from vpnctl.config import config_path
 
         directory = config_path().parent / "run"
-        directory.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if directory.is_symlink() or not directory.is_dir():
+            raise RuntimeError("Invalid WireGuard runtime directory.")
         directory.chmod(0o700)
         return directory
 
@@ -183,9 +202,12 @@ class WgCustomAdapter(ProviderAdapter):
         # Created 0600, not created then chmod-ed. write_text makes a 0644
         # file first, and a world readable window, however brief, is still a
         # window: the same reasoning the WARP device cache already used.
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            handle.write(conf)
+        from vpnctl.config import atomic_write
+        from vpnctl.profile import valid_interface
+
+        if not valid_interface(self._interface):
+            raise RuntimeError("Invalid WireGuard interface name.")
+        atomic_write(tmp, conf)
         return tmp
 
     def _alias_name_file(self) -> Path:
@@ -320,7 +342,13 @@ class WgCustomAdapter(ProviderAdapter):
                 f"wireguard-tools not found ({', '.join(missing)}). "
                 "Install: brew install wireguard-tools"
             )
+        from vpnctl.profile import valid_interface
+
+        if not valid_interface(self._interface):
+            raise RuntimeError("Invalid WireGuard interface name.")
         self._read_private_key()
+        if self._self_configured and self._dns and not dns_is_manageable():
+            raise RuntimeError("This system needs a wg-quick compatible DNS helper or a profile without DNS.")
 
     def connect(self) -> None:
         self.prepare()
@@ -402,8 +430,7 @@ class WgCustomAdapter(ProviderAdapter):
             f"{self._provider_id}: the tunnel came up but the peer never "
             f"answered, so it was torn down again and this machine is back on "
             f"its own connection.\n"
-            f"Either {self._endpoint.rpartition(':')[0] or self._endpoint} is "
-            f"not reachable, or this network drops WireGuard. "
+            "Check the server endpoint and network reachability. "
             f"`vpnctl docker-smoke-test` tells them apart without touching "
             f"your routing."
         )
@@ -423,16 +450,33 @@ class WgCustomAdapter(ProviderAdapter):
         remove_macos_routes(self._excludes)
         created_tmp_conf = False
         if self._tmp_conf is None or not self._tmp_conf.exists():
-            self._tmp_conf = self._write_tmp_conf()
-            created_tmp_conf = True
+            from vpnctl.profile import valid_interface
+
+            if not valid_interface(self._interface):
+                raise RuntimeError("Invalid WireGuard interface name.")
+            existing = self._runtime_dir() / f"{self._interface}.conf"
+            if existing.is_file():
+                self._tmp_conf = existing
+            elif self.status() == ProviderStatus.DISCONNECTED:
+                self._stop_transport()
+                return
+            else:
+                self._tmp_conf = self._write_tmp_conf()
+                created_tmp_conf = True
 
         if self._tmp_conf and self._tmp_conf.exists():
-            subprocess.run(
+            if self.status() == ProviderStatus.DISCONNECTED and created_tmp_conf:
+                self._cleanup_tmp()
+                self._stop_transport()
+                return
+            result = subprocess.run(
                 [*sudo_prefix(), _WG_QUICK, "down", str(self._tmp_conf)],
                 capture_output=True,
                 text=True,
                 check=False,
             )
+            if result.returncode and self.status() != ProviderStatus.DISCONNECTED:
+                raise RuntimeError("WireGuard did not confirm teardown. The runtime configuration is still available.")
             self._cleanup_tmp()
         elif created_tmp_conf:
             self._cleanup_tmp()
