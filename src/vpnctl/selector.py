@@ -14,13 +14,14 @@ from typing import Optional
 
 from vpnctl.config import Config, results_path
 from vpnctl.transports import WstunnelSettings, build_transport
-from vpnctl.providers.base import ProbeResult, ProviderAdapter
+from vpnctl.providers.base import ProbeResult, ProviderAdapter, ProviderStatus
 from vpnctl.providers.direct import PROVIDER_ID as DIRECT_PROVIDER_ID, DirectAdapter
 from vpnctl.providers.riseup import RiseupAdapter
 from vpnctl.providers.warp_masque import WarpMasqueAdapter
 from vpnctl.providers.warp_wireguard import WarpWireguardAdapter
 from vpnctl.providers.wg_custom import WgCustomAdapter
 from vpnctl.toml_utils import dumps as toml_dumps
+from vpnctl.warp_client import WarpClient
 
 
 def build_providers(cfg: Config) -> list[ProviderAdapter]:
@@ -58,6 +59,9 @@ def build_providers(cfg: Config) -> list[ProviderAdapter]:
                 address=cfg.wg_custom.address,
                 dns=cfg.wg_custom.dns,
                 allowed_ips=cfg.wg_custom.allowed_ips,
+                preshared_key_file=cfg.wg_custom.preshared_key_file,
+                keepalive=cfg.wg_custom.keepalive,
+                mtu=cfg.wg_custom.mtu,
                 excludes=excludes,
                 transport=build_transport(cfg.transport.kind, transport_settings),
             )
@@ -76,83 +80,76 @@ def build_providers(cfg: Config) -> list[ProviderAdapter]:
     return providers
 
 
+class BenchmarkError(RuntimeError):
+    """A comparison could not safely continue or restore its starting state."""
+
+
 def run_benchmark(
     providers: list[ProviderAdapter],
     *,
     status_cb=None,
 ) -> list[ProbeResult]:
-    """Sequentially benchmark each provider.
-
-    For each provider: connect it, probe it, disconnect it, record the result.
-
-    Two things about the teardown, both learned the hard way.
-
-    Every tunnel is taken down before the run starts, not just the one about
-    to be measured. Otherwise a tunnel that was already up kept the default
-    route while the first providers were probed, so their numbers were
-    measured through it.
-
-    And the teardown happens whether the connect succeeded or not. A connect
-    that timed out used to be left alone, and a provider that came up a
-    moment after its timeout stayed up for the rest of the run: every
-    remaining provider was then probed through that tunnel, so the whole
-    ranking, and the winner connect would later use, was measured wrong.
-
-    status_cb(msg: str) is called with progress messages if provided.
-    """
-
-    def _log(msg: str) -> None:
-        if status_cb:
-            status_cb(msg)
-
-    def _teardown(adapter: ProviderAdapter) -> None:
-        try:
-            adapter.disconnect()
-        except Exception as exc:
-            _log(f"[{adapter.provider_id}] could not disconnect: {exc}")
-
+    """Benchmark one provider at a time and restore the starting connection."""
+    log = status_cb or (lambda _: None)
+    official = WarpClient().snapshot()
+    if official.status not in ("missing", "disconnected"):
+        raise BenchmarkError("Check the official WARP client and disconnect it before benchmarking.")
+    if official.locked:
+        raise BenchmarkError("Cloudflare policy locks connection controls.")
+    candidates = [p for p in providers if not isinstance(p, WarpMasqueAdapter)]
+    if len(candidates) != len(providers):
+        log("Official WARP is measured through connection diagnostics.")
+    states = [(p, p.status()) for p in candidates if not p.is_control]
+    if any(state in (ProviderStatus.CONNECTING, ProviderStatus.ERROR) for _, state in states):
+        raise BenchmarkError("Wait for the current connection operation before benchmarking.")
+    original = [p for p, state in states if state == ProviderStatus.CONNECTED]
+    if len(original) > 1:
+        raise BenchmarkError("Disconnect overlapping providers before benchmarking.")
+    restore = original[0] if original else None
+    can_restore = True
     results: list[ProbeResult] = []
-
-    _log("clearing any active tunnel…")
-    for adapter in providers:
-        if not adapter.is_control:
-            _teardown(adapter)
-
-    for adapter in providers:
-        pid = adapter.provider_id
-
-        _log(f"[{pid}] connecting…")
-        try:
-            adapter.connect()
-        except Exception as exc:
-            _log(f"[{pid}] connect failed: {exc}")
-            # Tear down regardless: a provider that comes up just after its
-            # own timeout would otherwise carry every later measurement.
-            _teardown(adapter)
-            results.append(
-                ProbeResult(
-                    provider_id=pid,
-                    median_rtt_ms=9999.0,
-                    jitter_ms=9999.0,
-                    loss_pct=100.0,
-                    throughput_mbps=0.0,
-                    score=0.0,
-                    error=str(exc),
-                )
-            )
-            continue
-
-        try:
-            _log(f"[{pid}] probing…")
-            result = adapter.probe(lambda phase: _log(f"[{pid}] {phase}"))
+    try:
+        if restore is not None:
+            restore.disconnect()
+            if restore.status() != ProviderStatus.DISCONNECTED:
+                raise BenchmarkError("The original provider did not confirm disconnection.")
+        for adapter in candidates:
+            pid = adapter.provider_id
+            log(f"[{pid}] connecting…")
+            try:
+                adapter.connect()
+                if not adapter.is_control and adapter.status() != ProviderStatus.CONNECTED:
+                    raise RuntimeError("The provider did not confirm connection.")
+                result = adapter.probe(lambda phase: log(f"[{pid}] {phase}"))
+            except Exception:
+                result = ProbeResult(pid, 9999.0, 9999.0, 100.0, 0.0,
+                                     error="Connect or probe failed.")
+            finally:
+                if not adapter.is_control:
+                    can_restore = False
+                    try:
+                        adapter.disconnect()
+                        can_restore = adapter.status() == ProviderStatus.DISCONNECTED
+                    except Exception:
+                        pass
+                    if not can_restore:
+                        raise BenchmarkError(
+                            f"{pid} did not confirm cleanup. Check the current connection before continuing."
+                        )
             results.append(result)
-            _log(f"[{pid}] {result}")
-        finally:
-            _log(f"[{pid}] disconnecting…")
-            _teardown(adapter)
-
-    results.sort(key=lambda r: r.score, reverse=True)
-    return results
+            log(f"[{pid}] {result}")
+    finally:
+        if restore is not None and can_restore and restore.status() != ProviderStatus.CONNECTED:
+            try:
+                restore.connect()
+                if restore.status() != ProviderStatus.CONNECTED:
+                    raise RuntimeError("Unconfirmed restoration")
+                log(f"Restored {restore.provider_id}.")
+            except Exception:
+                raise BenchmarkError(
+                    f"Benchmark ended. The original connection ({restore.provider_id}) could not be confirmed."
+                ) from None
+    return sorted(results, key=lambda result: result.score, reverse=True)
 
 
 def control_provider_ids(providers: Optional[list[ProviderAdapter]] = None) -> set[str]:

@@ -66,10 +66,7 @@ class ProviderAdapter(abc.ABC):
 
     #: Whether this provider can work on this operating system at all.
     #:
-    #: Distinct from "its dependencies are missing". warp-cli does not exist
-    #: for Linux and never will, so reporting it as a missing dependency
-    #: there tells the user to install something uninstallable and makes
-    #: `doctor` exit non-zero for a machine with nothing wrong with it.
+    #: Distinct from missing dependencies or a missing optional client.
     @classmethod
     def supported(cls) -> bool:
         return True

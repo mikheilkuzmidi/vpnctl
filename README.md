@@ -1,76 +1,167 @@
 # vpnctl
 
-A VPN client for macOS that works the moment you clone it. No account, no
-payment, no server of your own, and nothing to configure.
+vpnctl is a terminal-first VPN client and network inspector for macOS and Linux.
+Run `vpnctl` for the keyboard menu, or use the same controls directly.
 
-```bash
-git clone https://github.com/mikheilkuzmidi/vpnctl && cd vpnctl
-pip install -e .
+```sh
+vpnctl                   # arrow keys to move, Enter to choose
+vpnctl on                # connect the selected provider
+vpnctl off               # disconnect the vpnctl-managed session
+vpnctl status --json     # read the current provider state
+vpnctl mode              # show all seven WARP modes
+vpnctl inspect           # read local connectivity settings
+```
+
+The first row controls the displayed connection. **WARP mode**, **Providers**,
+**Network Inspector**, and **Live monitor** use the same terminal interface.
+The interface adapts to the terminal's foreground and background. Resize
+the window to switch between a detail pane and a stacked layout.
+
+| Key | Action |
+| --- | --- |
+| Up / Down, or `k` / `j` | Move the focus |
+| Enter | Open or use the focused item |
+| Right | Open a subpage or advance the inspector section |
+| Esc or Left | Go back, or cancel a confirmation |
+| Tab / Shift+Tab | Switch inspector sections |
+| Page Up / Page Down, Home / End | Scroll or jump within the current view |
+| `[` / `]` | Scroll the wide detail pane when it is longer than the window |
+| `r` | Refresh local readings |
+| `?` / `q` | Open keyboard help / quit |
+
+Start setup from **Providers** or `vpnctl setup`. Import a .conf there, enter
+a WireGuard profile manually, or see the official client's requirements.
+Legacy provider setup includes a separate confirmation before contacting the
+provider. Opening vpnctl displays the existing connection and never starts
+a connectivity test. **Live monitor** and `vpnctl tui` start paused. Confirm
+**Start sampling** to measure ICMP latency and loss. Download measurement is
+a separate, single 256 KiB test.
+
+Install with Python 3.11 or later from a wheel or checkout.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install .
 vpnctl
 ```
 
-That opens a menu. Pick "Free VPN, set up for me" and it registers an
-anonymous Cloudflare WARP device, then `vpnctl connect` routes the whole
-machine through it.
+### Using the installed Cloudflare client
 
-It also measures the providers it can reach and ranks them, tests a tunnel in
-a container before touching your routing, and carries the tunnel over TLS on
-port 443 when the network you are on refuses to pass a VPN at all.
+Install the official Cloudflare WARP client, complete its registration, and
+make sure its `warp-cli` is available. vpnctl detects the modes advertised by
+the current client. The installed client handles credentials and its
+organization policies. A personal WARP connection already running outside
+vpnctl shows **Disconnect WARP...** in the menu. Review the active mode and
+confirm, or run `vpnctl off --external` in an interactive terminal. vpnctl
+rechecks the status, mode, policy and available connection counters before
+it sends the disconnect. Plain `vpnctl off` is for sessions started in vpnctl.
+If the installed client reports a managed connection or its policy or
+freshness cannot be checked, use the Cloudflare app. After disconnecting,
+choose the mode and use **Connect** to start a vpnctl-managed session.
 
-![connect, confirm, diagnose, monitor, disconnect](docs/vpnctl.gif)
+| Menu mode | CLI value | Scope |
+| --- | --- | --- |
+| DNS only (HTTPS) | `doh` | Cloudflare DNS over HTTPS |
+| DNS only (TLS) | `dot` | Cloudflare DNS over TLS |
+| Traffic and DNS (UDP) | `warp` | Eligible traffic and DNS proxying over UDP |
+| Traffic and DNS (HTTPS) | `warp+doh` | Eligible traffic and DNS over HTTPS |
+| Traffic and DNS (TLS) | `warp+dot` | Eligible traffic and DNS over TLS |
+| Local proxy | `proxy` | Applications using the configured local SOCKS proxy |
+| Traffic only | `tunnel_only` | Eligible traffic, with system DNS settings |
 
-That is a real run, recorded inside a Linux container because moving the
-default route needs root and on a Mac that means a password prompt. The
-handshake, the route move, the egress address and the throughput figures are
-all the ones the tool actually produced.
+The operating mode and tunnel protocol are separate. The installed client
+selects the tunnel protocol. Applications can have DNS and proxy settings of
+their own. See [Cloudflare's WARP mode documentation](https://developers.cloudflare.com/warp-client/warp-modes/).
 
-## What it connects to
-
-| Provider | Account | Cost | Notes |
-|----------|---------|------|-------|
-| `warp-wireguard` | none | free | Cloudflare WARP. Anonymous device registration, unlimited, fastest to set up. One large company carries your traffic. |
-| `riseup` | none | free | A privacy nonprofit, over OpenVPN. Also anonymous. Slower, and sometimes busy. Offers TCP on 53, 80 and 1194, which some restrictive networks pass. |
-| `wireguard-custom` | yours | your VPS | Your own WireGuard server. The only option where nobody else sees your traffic. `vpnctl bootstrap-wireguard-vps` sets one up. |
-| `direct` | n/a | n/a | Not a VPN. The unprotected connection, measured as the control every tunnel is ranked against. |
-
-Nothing personal is sent to any of them. WARP is told a freshly generated
-public key, a random install id, the string "PC" and a locale. Riseup issues a
-short-lived client certificate to anyone who asks; its own API reports
-`allow_anonymous: true` and `allow_registration: false`. Private keys are
-generated locally and never leave the machine, and every file holding one is
-created at mode 0600 rather than chmod-ed afterwards.
-
-## Requirements
-
-| Tool | Install | Needed for |
-|------|---------|------------|
-| Python 3.11 or newer | `brew install python` | everything |
-| wireguard-tools | `brew install wireguard-tools` | the WireGuard providers |
-| openvpn | `brew install openvpn` | Riseup |
-| Docker | Docker Desktop | the container tests only |
-| wstunnel | `brew install wstunnel` | the bypass transport only |
-
-`vpnctl setup` installs wireguard-tools for you if Homebrew is present.
-Bringing a tunnel up moves the default route, which needs root, so `connect`
-and `disconnect` ask for your password. Nothing else does.
-
-## Everyday use
-
-```bash
-vpnctl                  # the menu: everything below, by arrow key
-vpnctl setup            # choose a provider, once
-vpnctl doctor           # what is missing, per provider, with the fix
-vpnctl benchmark        # connect each provider in turn, measure it, rank it
-vpnctl connect          # route this machine through the best one
-vpnctl status           # current tunnel and the last benchmark
-vpnctl tui              # live RTT, jitter, loss and throughput
-vpnctl disconnect
+```sh
+vpnctl mode warp+doh             # choose for the next connection
+vpnctl on --provider warp
+vpnctl mode dot --apply          # apply to a vpnctl-managed WARP session
+vpnctl off
 ```
 
-`benchmark` runs a real probe against each provider: ping to three hosts for
-median RTT, jitter and loss, then a throughput measurement. Nothing is
-simulated, and the unprotected connection is one of the rows so the numbers
-mean something.
+### Using your own WireGuard provider or server
+
+Install `wg` and `wg-quick` from wireguard-tools. Import a single-peer `.conf`
+with an interface address, private key, peer public key, endpoint and allowed
+routes. Optional fields include IPv4/IPv6 DNS addresses, MTU, keepalive and a
+preshared key. The import copies secret keys to private local files and rejects
+hooks, custom routing directives, and multi-peer profiles. Disconnect before
+replacing the saved custom profile. Route changes can prompt for administrator
+authorization.
+
+```sh
+vpnctl import-wireguard /path/to/profile.conf
+vpnctl select wireguard
+vpnctl on
+vpnctl off
+```
+
+Legacy provider IDs, the live terminal monitor, setup and existing provider
+configuration continue to work. The older `warp-wireguard` provider uses a
+separately registered cached device and the stock WireGuard tools. Choose it
+in `vpnctl setup` to register. Legacy `warp-masque` commands that use the installed
+client respect its current tunnel protocol. The original benchmarking and setup
+tools are under **Providers** and **More commands**.
+
+### Network Inspector
+
+The default view reads local interfaces, link state, MTU, counters, IPv4/IPv6
+routes, system resolvers and proxies. Open it from the main menu or run
+`vpnctl inspect --interactive`. Tab switches sections. Enter opens the focused
+reading's source, timestamp and limits. **Actions** contains the in-memory
+comparison baseline, redacted JSON export and the local-address view. The local address view is explicit. On
+macOS, radio metrics use the current CoreWLAN interface when macOS supplies
+them. Linux uses the available `ip`, resolver and `iw` tools.
+
+```sh
+vpnctl inspect --json > before.json
+vpnctl inspect --baseline before.json
+vpnctl inspect --test
+vpnctl inspect --test --throughput
+vpnctl inspect --test --public-address
+```
+
+**Run connectivity tests** sends a few requests to Cloudflare. The report
+can include system DNS timing, hostname and certificate chain validation,
+the negotiated HTTPS TLS version, certificate issuer and expiration, TCP
+latency and jitter, ICMP loss, and Cloudflare's WARP marker for a particular
+request. Proxy mode uses the reported loopback SOCKS port and marks the test
+inconclusive if the port is unavailable. Certificate details are validated
+against the packaged public CA bundle. The download test is a separate
+256 KiB sample. The public-address option can return an egress address, ASN
+and network operator. Those readings stay outside redacted exports.
+
+The report marks provider settings as configured, OS readings as observed,
+and successful bounded tests as verified for the tested request. System
+resolver configuration, aggregate WARP DNS proxy counters and DNS replies
+cannot establish upstream DNS encryption. A WARP marker cannot describe another application or family.
+The default export omits addresses, gateway IPs, network names, accounts
+and keys. Public test endpoints receive ordinary connection metadata.
+
+`watch` observes the current path and compares available saved measurements.
+`watch --apply` authorizes active benchmark rounds and policy switches.
+A deliberate `benchmark` refuses to interrupt an active official WARP
+session and attempts to restore a previously active legacy provider.
+
+### Optional macOS app
+
+The app is a separate build with its own bundled runtime. It opens the same
+controls in a native window and adds a text-only **vpnctl** item to the menu
+bar. Click **Connect** or **Disconnect** in either place for a vpnctl session.
+Choose System, Light or Dark under **Settings**. Custom WireGuard uses a
+Terminal authorization prompt. The app still reads the installed provider
+tools when started from Finder.
+
+```sh
+macos/build-app.sh                 # requires Xcode tools and uv
+macos/build-app.sh build/macos --run
+```
+
+The build uses an installed relocatable Python 3.12. Set `VPNCTL_PYTHON`
+to the Python executable if it is in a custom location. The Apple Silicon
+local review bundle uses an ad hoc signature.
 
 ## When the network blocks VPNs
 
@@ -169,8 +260,8 @@ vpnctl docker-smoke-test --provider warp-wireguard
 ```
 
 It checks the things worth checking: that the egress address actually changed,
-that Cloudflare agrees the traffic arrived over WARP, and that DNS resolves
-inside the tunnel rather than leaking to the local network.
+whether Cloudflare recognizes the test request as WARP traffic and whether
+DNS resolves from the container.
 
 ```bash
 vpnctl transport test

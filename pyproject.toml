@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vpnctl"
-version = "0.1.0"
-description = "A macOS and Linux VPN client that works with no account, no payment and no server of your own"
+version = "0.2.1"
+description = "VPN controls and network diagnostics for macOS and Linux"
 readme = "README.md"
 requires-python = ">=3.11"
 # SPDX string plus the file, which is the current PEP 639 form. The old
@@ -28,6 +28,7 @@ classifiers = [
     "Topic :: System :: Networking",
 ]
 dependencies = [
+    "certifi>=2024.7.4",
     "click>=8.1",
     "rich>=13.0",
     "httpx>=0.27",

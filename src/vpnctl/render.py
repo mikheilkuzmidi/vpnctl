@@ -25,32 +25,22 @@ from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
 
-# One palette, named by meaning rather than by colour.
-#
-# Before this the same idea was spelled differently on every screen: a good
-# value was "green" here and "bold green" there, a heading was "bold" or
-# "bold cyan" depending on the file, and "dim" did duty for labels, hints,
-# absent values and whole paragraphs. Naming them means a screen asks for
-# "ok" and gets whatever ok looks like, and changing what it looks like is
-# one edit.
-#
-# Cyan is the accent throughout, because it is the one colour the terminal
-# chrome and the key hints already shared.
+# Styling uses each terminal's foreground and background.
 THEME = Theme(
     {
-        "ok": "green",
-        "warn": "yellow",
-        "bad": "red",
-        "accent": "cyan",
-        "key": "bold cyan",      # a keyboard key in a footer
+        "ok": "bold",
+        "warn": "bold",
+        "bad": "bold",
+        "accent": "bold",
+        "key": "bold",      # a keyboard key in a footer
         "label": "dim",          # the left column of a key/value block
         "muted": "dim",          # prose that is not the point
         "absent": "dim",         # a value that is not there yet
         "heading": "bold",
         "selected": "bold",
         "rule": "dim",
-        "spark.rtt": "green",
-        "spark.down": "cyan",
+        "spark.rtt": "bold",
+        "spark.down": "bold",
     }
 )
 

@@ -181,6 +181,9 @@ def _adapter_for(cfg: Config, provider_id: str):
             address=cfg.wg_custom.address,
             dns=cfg.wg_custom.dns,
             allowed_ips=cfg.wg_custom.allowed_ips,
+            mtu=cfg.wg_custom.mtu,
+            keepalive=cfg.wg_custom.keepalive,
+            preshared_key_file=cfg.wg_custom.preshared_key_file,
             excludes=[],
         )
     raise NotConfigured(

@@ -35,35 +35,62 @@ class MenuFacts:
     provider: str = ""
     transport: str = "direct"
     split_tunnel: str = "disabled"
+    active: bool = False
+    owned: bool = False
+    external_warp: bool = False
 
 
 def snapshot() -> MenuFacts:
     """Read the state the menu header and detail panes want to show."""
     from vpnctl.config import load_config
-    from vpnctl.selector import build_providers
-    from vpnctl.providers.base import ProviderStatus
 
     try:
-        cfg = load_config()
-        providers = build_providers(cfg)
+        cfg = load_config(create=False)
     except Exception:
         # A menu that cannot draw itself because the config is unreadable is
         # worse than a menu with a vague header.
         return MenuFacts()
 
-    connected = [
-        p.provider_id
-        for p in providers
-        if not p.is_control and p.status() == ProviderStatus.CONNECTED
-    ]
-    tunnels = [p.provider_id for p in providers if not p.is_control]
+    from vpnctl.controls import Controls, ControlError
+    from vpnctl.warp_client import MODES
+
+    try:
+        state = Controls().snapshot()
+    except (ControlError, OSError):
+        return MenuFacts()
+    active = state["active_provider"]
+    provider = active or state["provider"]
+    warp, wireguard = state["warp"], state["wireguard"]
+    owned = warp["owned"] if provider == "warp" else wireguard["owned"]
+    external_warp = active == "warp" and not owned and warp["external_control"]
+    if provider == "warp":
+        status = warp["status"]
+        mode = MODES.get(warp["mode"] if active else state["selected_mode"])
+        summary = "Cloudflare WARP / " + ("unavailable" if status == "missing" else status)
+        if mode:
+            summary += "\n" + ("" if active else "Next mode  ") + mode.name
+            if active and mode.traffic != "none" and warp["protocol"]:
+                summary += " / " + warp["protocol"]
+        if active and not owned:
+            summary += ("\nStarted in Cloudflare WARP." if external_warp
+                        else "\nManage this connection in the Cloudflare WARP app.")
+        elif warp["message"]:
+            summary += "\n" + warp["message"]
+    else:
+        status = wireguard["state"] if wireguard["state"] != "missing" else "profile needed"
+        summary = "Custom WireGuard / " + status
+        if wireguard["message"]:
+            summary += "\n" + wireguard["message"]
 
     excludes = cfg.split_tunnel.excludes if cfg.split_tunnel.enabled else []
     return MenuFacts(
         status_line=(
-            f"{connected[0]}, connected" if connected else "not connected"
+            summary or "not connected"
         ),
-        provider=connected[0] if connected else (tunnels[0] if tunnels else ""),
+        provider=provider,
+        active=bool(active),
+        owned=owned,
+        external_warp=external_warp,
         transport=cfg.transport.kind,
         split_tunnel=(
             f"enabled, {len(excludes)} excluded" if excludes else "disabled"
@@ -76,45 +103,27 @@ def build(facts: Optional[MenuFacts] = None) -> list[MenuEntry]:
     facts = facts or MenuFacts()
     provider = facts.provider or "no provider configured yet"
 
-    return [
-        MenuEntry(
-            "Connect",
-            "connect",
-            "route this machine through the VPN",
-            "Routes every connection on this machine through the VPN, not "
-            "just a browser.\n\n"
-            f"Provider: {provider}.\n\n"
-            "Asks for your password. Moving the default route needs root, "
-            "and nothing else in the tool does.",
-        ),
-        MenuEntry(
-            "Disconnect",
-            "disconnect",
-            "tear down the active tunnel",
-            "Removes the tunnel and puts the original route back, so traffic "
-            "returns to the plain connection.\n\n"
-            "Safe to run when nothing is connected.",
-        ),
-        MenuEntry(
-            "Status",
-            "status",
-            "what is up, and the last benchmark",
-            "Which providers are up, and the ranked results of the last "
-            "benchmark.\n\n"
-            f"Transport: {facts.transport}. Split tunnel: {facts.split_tunnel}.",
-        ),
-        MenuEntry(
-            "Live monitor",
-            "tui",
-            "RTT, jitter, loss and throughput as they change",
-            "A live view of the connection: latency, jitter, packet loss and "
-            "download speed, measured continuously.\n\n"
-            "Ctrl-C returns here.",
-        ),
+    if facts.active and facts.owned:
+        toggle = MenuEntry("Disconnect", "off", "Disconnect the current vpnctl connection.")
+    elif facts.external_warp:
+        toggle = MenuEntry("Disconnect WARP...", "off", "Review and confirm the active Cloudflare WARP session.",
+                           kwargs={"external": True})
+    elif facts.active:
+        toggle = MenuEntry("Connection status", "status", "This connection is managed outside vpnctl.")
+    else:
+        toggle = MenuEntry("Connect", "connect", "Connect the selected provider.",
+                           f"Provider {provider}. WireGuard can require an administrator password.",
+                           kwargs={"selected": True})
+    entries = [
+        toggle,
+        MenuEntry("WARP mode", "mode", "Choose what WARP carries and how it handles DNS.",
+                  kwargs={"pick": True}),
+        MenuEntry("Network Inspector", "inspect", "Read local links, routes and DNS or run connectivity tests.",
+                  kwargs={"interactive": True}),
         MenuEntry(
             "Providers",
             None,
-            "set up, benchmark, check prerequisites",
+            "Choose the provider or import a WireGuard profile.",
             "Choosing who carries your traffic, and measuring how well they "
             "do it.\n\n"
             "Your own server is set up from the command line, because it "
@@ -122,6 +131,10 @@ def build(facts: Optional[MenuFacts] = None) -> list[MenuEntry]:
             "  vpnctl bootstrap-wireguard-vps --ssh-target user@host "
             "--identity-file ./key.pem --with-wstunnel",
             children=[
+                MenuEntry("Choose provider", "select", "Choose Cloudflare WARP or Custom WireGuard.",
+                          kwargs={"pick": True}),
+                MenuEntry("Import WireGuard profile", "import-wireguard", "Use an existing single-peer WireGuard .conf file.",
+                          prompt=("profile", "Path to the profile")),
                 MenuEntry(
                     "Set up a provider",
                     "setup",
@@ -153,13 +166,15 @@ def build(facts: Optional[MenuFacts] = None) -> list[MenuEntry]:
             ],
         ),
         MenuEntry(
-            "Diagnostics",
+            "More commands",
             None,
-            "what this network allows, and proof a tunnel works",
+            "Open the legacy monitor and tools.",
             "Working out whether a problem is your configuration or the "
             "network you are on.\n\n"
             "Nothing in here changes this machine's routing.",
             children=[
+                MenuEntry("Live monitor", "tui", "Watch live latency, jitter, loss and throughput."),
+
                 MenuEntry(
                     "Diagnose this network",
                     "diagnose",
@@ -285,17 +300,23 @@ def build(facts: Optional[MenuFacts] = None) -> list[MenuEntry]:
                     "Watch and recommend",
                     "watch",
                     "probe periodically and say when a switch is worth it",
-                    "Probes the active tunnel on a timer, re-benchmarks "
-                    "occasionally, and reports when another provider would "
-                    "be materially better.\n\n"
-                    "Recommends only: it will not switch anything by itself. "
-                    "Ctrl-C returns here.",
+                    "Observes the current provider and compares live measurements "
+                    "with saved benchmark results. Ctrl-C returns here.",
                     kwargs={"do_apply": False},
                 ),
             ],
         ),
         MenuEntry("Exit", "exit", "leave the menu"),
     ]
+    # Keep legacy tools reachable without another top-level group.
+    more = next(entry for entry in entries if entry.label == "More commands")
+    advanced = next(entry for entry in entries if entry.label == "Advanced")
+    more.children.append(advanced)
+    entries.remove(advanced)
+    if toggle.action != "status":
+        more.children.insert(0, MenuEntry("Status", "status", "Show live providers and saved ranking.",
+                                          f"Transport {facts.transport}. Split tunnel {facts.split_tunnel}."))
+    return entries
 
 
 def walk(entries: list[MenuEntry]):

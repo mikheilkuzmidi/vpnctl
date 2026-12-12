@@ -21,6 +21,7 @@ from vpnctl.providers.base import (
     ProviderStatus,
 )
 from vpnctl.platform import IS_MACOS
+from vpnctl.warp_client import WarpClient
 from vpnctl.probe import run_probe
 from vpnctl.split_tunnel import apply_warp_excludes, remove_warp_excludes
 
@@ -46,9 +47,7 @@ class WarpMasqueAdapter(ProviderAdapter):
 
     @classmethod
     def supported(cls) -> bool:
-        # warp-cli ships for macOS and Windows only. On Linux this provider
-        # is not broken, it is inapplicable.
-        return IS_MACOS
+        return IS_MACOS or shutil.which(_WARP_CLI) is not None
     def __init__(self, excludes: list[str] | None = None) -> None:
         self._excludes: list[str] = excludes or []
 
@@ -89,17 +88,14 @@ class WarpMasqueAdapter(ProviderAdapter):
         _run(["disconnect"], check=False)
 
     def status(self) -> ProviderStatus:
-        if not shutil.which(_WARP_CLI):
-            return ProviderStatus.UNKNOWN
-        result = _run(["status"], check=False)
-        out = result.stdout.lower()
-        if "connected" in out and "disconnected" not in out:
-            return ProviderStatus.CONNECTED
-        if "connecting" in out:
-            return ProviderStatus.CONNECTING
-        if "disconnected" in out:
-            return ProviderStatus.DISCONNECTED
-        return ProviderStatus.UNKNOWN
+        state = WarpClient().snapshot().status
+        return {
+            "connected": ProviderStatus.CONNECTED,
+            "connecting": ProviderStatus.CONNECTING,
+            "disconnecting": ProviderStatus.CONNECTING,
+            "disconnected": ProviderStatus.DISCONNECTED,
+            "error": ProviderStatus.ERROR,
+        }.get(state, ProviderStatus.UNKNOWN)
 
     def probe(self, on_progress: Optional[ProgressFn] = None) -> ProbeResult:
         return run_probe(_PROVIDER_ID, on_progress)

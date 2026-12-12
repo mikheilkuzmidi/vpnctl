@@ -11,9 +11,11 @@ Commands:
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tomllib
+from pathlib import Path
 from typing import Optional
 
 import click
@@ -24,17 +26,23 @@ from rich.text import Text
 
 from vpnctl.bootstrap import bootstrap_wireguard_vps
 from vpnctl.tailscale_bootstrap import bootstrap_tailscale_exit_node
-from vpnctl import menu, menu_model, render
+from vpnctl import menu, render
 from vpnctl.config import config_path, configure_transport, load_config
+from vpnctl.inspector import inspect_network
+from vpnctl.controls import ControlError, Controls
+from vpnctl.profile import ProfileError, import_profile
+from vpnctl.providers.warp_masque import WarpMasqueAdapter
+from vpnctl.warp_client import MODES
+
 from vpnctl.docker_smoke import (
     SANDBOXABLE,
     NoHandshake,
     NotConfigured,
     run_docker_smoke,
 )
-from vpnctl.providers.base import ProviderStatus
+from vpnctl.providers.base import ProviderAdapter, ProviderStatus
 from vpnctl.selector import (
-    build_providers,
+    BenchmarkError, build_providers,
     load_results,
     control_provider_ids,
     pick_winner,
@@ -43,10 +51,8 @@ from vpnctl.selector import (
 )
 from vpnctl.bypass import BypassError, run_bypass_test
 from vpnctl.netcheck import run_checks
-from vpnctl.setup_wizard import needs_setup, run_setup
 from vpnctl.split_tunnel import list_warp_excludes, public_excludes
 from vpnctl.toml_utils import dumps as toml_dumps
-from vpnctl.tui import run_tui
 from vpnctl.watch import run_watch
 
 console = render.console()
@@ -75,7 +81,7 @@ def _status_badge(s: ProviderStatus) -> str:
 @click.version_option(package_name="vpnctl")
 @click.pass_context
 def main(ctx: click.Context) -> None:
-    """Zero-cost VPN selector for macOS.
+    """VPN connection controls and diagnostics for macOS and Linux.
 
     Run with no arguments for the menu; every action is also a subcommand, so
     scripts and the menu drive exactly the same code.
@@ -84,10 +90,188 @@ def main(ctx: click.Context) -> None:
         ctx.exit(run_menu(ctx))
 
 
+def _action(enable: bool, provider: str | None, mode: str | None = None) -> None:
+    controls = Controls()
+    try:
+        if enable:
+            controls.on(provider=provider, mode=mode)
+        else:
+            controls.off(provider=provider)
+    except (ControlError, OSError) as error:
+        raise click.ClickException(str(error)) from None
+    _print_connection(controls.snapshot())
+
+
+def _print_connection(value: dict) -> None:
+    warp = value["warp"]
+    mode = MODES.get(warp["mode"])
+    rows = [
+        ("Cloudflare WARP", warp["status"]),
+        ("WARP mode", mode.name if mode else "Unavailable"),
+        ("Tunnel protocol", warp["protocol"] or "Unavailable"),
+        ("WireGuard profile", value["wireguard"]["state"]),
+    ]
+    if mode:
+        rows.append(("Mode scope", mode.scope))
+    if warp["message"]:
+        rows.append(("WARP", warp["message"]))
+    render.rows(console, rows)
+
+
+@main.command()
+@click.option("--provider", type=click.Choice(["warp", "wireguard"]))
+@click.option("--mode", "warp_mode", type=click.Choice(list(MODES)))
+def on(provider, warp_mode) -> None:
+    """Connect the selected provider and confirm its reported state."""
+    _action(True, provider, warp_mode)
+
+
+def _confirm_external_warp(controls: Controls) -> bool:
+    if not sys.stdin.isatty():
+        raise ControlError("Confirm the external WARP disconnect from an interactive terminal.")
+    confirmation = controls.preview_external_warp()
+    if not click.confirm(
+        f"Disconnect Cloudflare WARP ({confirmation.summary})? Traffic will use the available system routes.",
+        default=False, err=True,
+    ):
+        return False
+    controls.disconnect_external_warp(confirmation)
+    return True
+
+
+@main.command()
+@click.option("--provider", type=click.Choice(["warp", "wireguard"]))
+@click.option("--external", is_flag=True, help="Ask before disconnecting a personal WARP session started outside vpnctl.")
+def off(provider, external=False) -> None:
+    """Disconnect a vpnctl session or explicitly confirm an external WARP disconnect."""
+    if not external:
+        _action(False, provider)
+        return
+    if provider == "wireguard":
+        raise click.UsageError("--external applies only to Cloudflare WARP.")
+    controls = Controls()
+    try:
+        if _confirm_external_warp(controls):
+            _print_connection(controls.snapshot())
+        else:
+            click.echo("WARP disconnect canceled.")
+    except (ControlError, OSError) as error:
+        raise click.ClickException(str(error)) from None
+
+
+@main.command()
+@click.argument("value", required=False, type=click.Choice(list(MODES)))
+@click.option("--apply", "apply_now", is_flag=True, help="Apply to a WARP session managed by vpnctl.")
+@click.option("--pick", is_flag=True, hidden=True)
+@click.pass_context
+def mode(ctx, value, apply_now, pick=False) -> None:
+    """Show the seven WARP modes or set the next connection's mode."""
+    if pick:
+        ctx.exit(_run_terminal(ctx, "mode"))
+    controls = Controls()
+    try:
+        if value is None:
+            if apply_now:
+                raise ControlError("Choose a mode to apply.")
+            value = controls.snapshot()
+            render.rows(console, [
+                (item["id"], f"{item['name']} | {item['scope']}" +
+                 ("" if item["supported"] else " Unavailable in this client."))
+                for item in value["modes"]
+            ])
+            click.echo(f"Selected mode: {value['selected_mode'] or 'Unavailable'}")
+        elif apply_now:
+            snapshot = controls.snapshot()
+            if not snapshot["warp"]["owned"] or snapshot["warp"]["status"] != "connected":
+                raise ControlError("Connect WARP in vpnctl before applying an active mode change.")
+            _action(True, "warp", value)
+        else:
+            controls.choose(mode=value)
+            click.echo(f"Selected {MODES[value].name} for the next connection.")
+    except (ControlError, OSError) as error:
+        raise click.ClickException(str(error)) from None
+
+
+@main.command()
+@click.argument("provider", required=False, type=click.Choice(["warp", "wireguard"]))
+@click.option("--pick", is_flag=True, hidden=True)
+@click.pass_context
+def select(ctx, provider, pick=False) -> None:
+    """Show or select the provider for vpnctl on."""
+    if pick:
+        ctx.exit(_run_terminal(ctx, "providers"))
+    controls = Controls()
+    try:
+        if provider:
+            controls.choose(provider=provider)
+        click.echo(controls.preferences()["provider"])
+    except (ControlError, OSError) as error:
+        raise click.ClickException(str(error)) from None
+
+
+@main.command("inspect")
+@click.option("--json", "as_json", is_flag=True, help="Print structured evidence.")
+@click.option("--test", "active", is_flag=True, help="Run small connectivity checks at Cloudflare.")
+@click.option("--throughput", is_flag=True, help="Include one 256 KiB download sample.")
+@click.option("--public-address", "public", is_flag=True, help="Include the public address and network metadata returned by Cloudflare.")
+@click.option("--show-addresses", is_flag=True, help="Show local addresses and gateways.")
+@click.option("--baseline", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Compare with a redacted JSON report.")
+@click.option("--interactive", is_flag=True, help="Open the interactive Network Inspector.")
+@click.pass_context
+def inspect_cmd(ctx, as_json, active, throughput, public, show_addresses, baseline, interactive=False) -> None:
+    """Inspect local links, DNS, proxy, routes and connectivity evidence."""
+    if interactive:
+        ctx.exit(_run_terminal(ctx, "inspector"))
+    old = None
+    if baseline:
+        try:
+            with baseline.open("rb") as file:
+                old = json.loads(file.read(262145))
+            if not isinstance(old, dict) or old.get("redacted") is not True or old.get("schema") != 1:
+                raise ValueError
+        except (OSError, ValueError):
+            raise click.ClickException("Choose a valid redacted inspector report.") from None
+    try:
+        report = inspect_network(active=active, throughput=throughput, public=public,
+                                 show_addresses=show_addresses, baseline=old)
+    except (ControlError, OSError) as error:
+        raise click.ClickException(str(error)) from None
+    if as_json:
+        click.echo(json.dumps(report, indent=2))
+        return
+    click.echo(_report_text(report))
+
+
+def _report_text(report: dict) -> str:
+    lines = []
+    section = ""
+    for row in report["rows"]:
+        if row["section"] != section:
+            section = row["section"]
+            lines.extend(("", section))
+        lines.append(f"  {row['title']}  [{row['state']}]  {row['value']}")
+        lines.append(f"    {row['source']}  |  {row['timestamp']}")
+        if row["next_step"]:
+            lines.append(f"    {row['next_step']}")
+    return "\n".join(lines).lstrip() + "\n"
+
+
+@main.command("import-wireguard")
+@click.argument("profile", type=click.Path(path_type=Path))
+def import_wireguard(profile) -> None:
+    """Import a single-peer WireGuard file without executing profile hooks."""
+    try:
+        import_profile(Path(profile).expanduser())
+    except (ControlError, ProfileError, OSError, ValueError) as error:
+        message = str(error) if isinstance(error, (ControlError, ProfileError)) else "Could not save the WireGuard profile."
+        raise click.ClickException(message) from None
+    click.echo("WireGuard profile saved. Connect with vpnctl on --provider wireguard.")
+
+
 @main.command()
 def doctor() -> None:
     """Check all dependencies and provider configurations."""
-    cfg = load_config()
+    cfg = load_config(create=False)
     providers = build_providers(cfg)
 
     if not providers:
@@ -146,7 +330,7 @@ def doctor() -> None:
 
 @main.command()
 def benchmark() -> None:
-    """Benchmark all enabled providers and save ranked results."""
+    """Compare enabled legacy providers, then restore the starting connection."""
     cfg = load_config()
     providers = build_providers(cfg)
 
@@ -175,7 +359,10 @@ def benchmark() -> None:
             else:
                 spinner.update(f"[muted]{msg}[/muted]")
 
-        results = run_benchmark(providers, status_cb=_log)
+        try:
+            results = run_benchmark(providers, status_cb=_log)
+        except BenchmarkError as error:
+            raise click.ClickException(str(error)) from None
 
     save_results(results)
 
@@ -185,19 +372,26 @@ def benchmark() -> None:
     winner = pick_winner(results, controls=control_provider_ids(providers))
     if winner:
         console.print(
-            f"\n[bold green]Winner:[/bold green] {winner.provider_id}  "
+            f"\n[bold]Winner[/bold]   {winner.provider_id}  "
             f"score={winner.score:.2f}"
         )
 
 
 @main.command()
 @click.argument("provider", required=False)
-def connect(provider: Optional[str]) -> None:
+@click.option("--mode", "warp_mode", type=click.Choice(list(MODES)))
+@click.option("--selected", is_flag=True, hidden=True)
+def connect(provider: Optional[str], warp_mode: str | None = None, selected=False) -> None:
     """Connect the top-ranked provider (or a named one).
 
     PROVIDER  Optional provider ID, e.g. warp-masque, warp-wireguard,
               wireguard-custom.  Defaults to the top-ranked result.
     """
+    if selected or provider in ("warp", "wireguard") or warp_mode:
+        if warp_mode and provider not in (None, "warp", "warp-masque"):
+            raise click.ClickException("WARP modes apply only to the Cloudflare client.")
+        _action(True, "warp" if warp_mode else provider, warp_mode)
+        return
     cfg = load_config()
     providers = build_providers(cfg)
 
@@ -258,24 +452,38 @@ def connect(provider: Optional[str]) -> None:
                     "`vpnctl benchmark` ranks them.[/muted]"
                 )
 
+    if isinstance(target, WarpMasqueAdapter):
+        _action(True, "warp")
+        return
+
+    from vpnctl.warp_client import WarpClient
+    if isinstance(target, ProviderAdapter):
+        official = WarpClient().snapshot()
+        if official.status not in ("disconnected", "missing"):
+            raise click.ClickException("Check and disconnect the official WARP client before changing legacy providers.")
+
+    previous = None
     for adapter in providers:
-        # Same reason as in disconnect: the control is not a tunnel, and
-        # "Disconnecting direct first" described something that never
-        # happened and could not.
         if adapter is target or adapter.is_control:
             continue
+        if adapter.status() == ProviderStatus.CONNECTED:
+            if not provider or previous is not None:
+                raise click.ClickException("Disconnect the other active provider first.")
+            previous = adapter
+    if previous is not None:
+        console.print(f"Disconnecting [heading]{previous.provider_id}[/heading] first…")
         try:
-            if adapter.status() == ProviderStatus.CONNECTED:
-                console.print(
-                    f"Disconnecting [heading]{adapter.provider_id}[/heading] first…"
-                )
-                adapter.disconnect()
+            previous.disconnect()
+            if isinstance(previous, ProviderAdapter) and previous.status() != ProviderStatus.DISCONNECTED:
+                raise RuntimeError
         except Exception:
-            pass
+            raise click.ClickException("The previous provider did not confirm disconnection.") from None
 
     console.print(f"Connecting [heading]{target.provider_id}[/heading]…")
     try:
         target.connect()
+        if isinstance(target, ProviderAdapter) and target.status() != ProviderStatus.CONNECTED:
+            raise RuntimeError("The provider did not confirm connection.")
         render.verdict(console, f"{target.provider_id} connected.")
 
         # And then say what you actually got. Reporting "connected" and
@@ -309,20 +517,36 @@ def connect(provider: Optional[str]) -> None:
         console.print("Rolling back, disconnecting…")
         try:
             target.disconnect()
+            if previous is not None:
+                if target.status() != ProviderStatus.DISCONNECTED:
+                    raise RuntimeError("Target disconnection is unconfirmed")
+                previous.connect()
+                if previous.status() != ProviderStatus.CONNECTED:
+                    raise RuntimeError("Previous connection is unconfirmed")
+                console.print(f"Restored {previous.provider_id}.")
         except Exception:
-            pass
+            err_console.print("Rollback could not be confirmed. Check vpnctl status.")
         sys.exit(1)
 
 
 @main.command()
-def status() -> None:
-    """Show current tunnel state and last benchmark results."""
-    cfg = load_config()
+@click.option("--json", "as_json", is_flag=True, help="Print the connection snapshot as JSON.")
+def status(as_json=False) -> None:
+    """Show current provider state and last benchmark results."""
+    if as_json:
+        click.echo(json.dumps(Controls().snapshot(), indent=2))
+        return
+    cfg = load_config(create=False)
     providers = build_providers(cfg)
 
     tunnelled = False
     rows: list[tuple[str, str]] = []
     for adapter in providers:
+        if isinstance(adapter, WarpMasqueAdapter):
+            value = Controls().snapshot()
+            _print_connection(value)
+            tunnelled |= value["warp"]["status"] == "connected"
+            continue
         state = adapter.status()
         badge = _status_badge(state)
         if adapter.is_control:
@@ -345,7 +569,7 @@ def status() -> None:
     render.header(
         console,
         "vpnctl status",
-        "protected" if tunnelled else "not protected",
+        "provider active" if tunnelled else "no enabled provider active",
     )
     render.rows(console, rows)
 
@@ -372,7 +596,7 @@ def status() -> None:
     if not tunnelled:
         render.verdict(
             console,
-            "No tunnel is up, so this machine's traffic is not protected.",
+            "No enabled provider reports a connection. Traffic may use routes not protected by vpnctl.",
             ok=False,
         )
 
@@ -387,9 +611,10 @@ def status() -> None:
 
 
 @main.command()
-def tui() -> None:
-    """Live TUI monitor: real-time RTT, jitter, loss, and download speed."""
-    run_tui()
+@click.pass_context
+def tui(ctx) -> None:
+    """Open the live monitor. Sampling starts after confirmation."""
+    ctx.exit(_run_terminal(ctx, "monitor"))
 
 
 @main.command()
@@ -401,12 +626,11 @@ def tui() -> None:
     help="Automatically switch to a better provider when policy is met.",
 )
 def watch(do_apply: bool) -> None:
-    """Periodic watch loop: probe active tunnel + full benchmark + policy.
+    """Observe the active path and compare against saved metrics.
 
-    Without --apply, recommendations are printed but no switch is made.
-    With --apply, the switch is performed automatically.
+    --apply authorizes disruptive benchmark rounds and policy-based switches.
     """
-    cfg = load_config()
+    cfg = load_config(create=False)
 
     def _log(msg: str) -> None:
         console.print(msg)
@@ -419,7 +643,7 @@ def watch(do_apply: bool) -> None:
 
 @main.command()
 def disconnect() -> None:
-    """Disconnect all active tunnels."""
+    """Disconnect active legacy providers and vpnctl-managed WARP."""
     cfg = load_config()
     providers = build_providers(cfg)
 
@@ -437,10 +661,16 @@ def disconnect() -> None:
         try:
             if adapter.status() != ProviderStatus.CONNECTED:
                 continue
+            if isinstance(adapter, WarpMasqueAdapter):
+                Controls().off(provider="warp")
+                torn_down.append("warp")
+                continue
             console.print(
                 f"Disconnecting [heading]{adapter.provider_id}[/heading]…"
             )
             adapter.disconnect()
+            if isinstance(adapter, ProviderAdapter) and adapter.status() != ProviderStatus.DISCONNECTED:
+                raise RuntimeError("The provider did not confirm disconnection.")
             torn_down.append(adapter.provider_id)
         except Exception as exc:
             # Tearing one tunnel down must not stop the others, and must not
@@ -465,14 +695,15 @@ def disconnect() -> None:
         # fact, and it goes on its own line.
         render.verdict(
             console,
-            f"✓ {', '.join(torn_down)} disconnected successfully.",
+            f"{', '.join(torn_down)} disconnected successfully.",
         )
         console.print(
-            "[muted]  Back on the plain connection, which is not "
-            "protected.[/muted]"
+            "[muted]  Traffic on the plain connection is not protected by a vpnctl tunnel.[/muted]"
         )
-    else:
-        console.print("[muted]No tunnel is up.[/muted]")
+    elif not failed:
+        console.print("[muted]No tunnel is up among enabled vpnctl providers.[/muted]")
+    if failed:
+        sys.exit(1)
 
 
 @main.command("diagnose")
@@ -608,9 +839,10 @@ def transport_test(rebuild: bool) -> None:
 
 
 @main.command("setup")
-def setup() -> None:
-    """Get this machine ready to connect: one question, then done."""
-    sys.exit(run_setup(console))
+@click.pass_context
+def setup(ctx) -> None:
+    """Open the provider setup screen."""
+    ctx.exit(_run_terminal(ctx, "setup"))
 
 
 @main.command("docker-smoke-test")
@@ -822,7 +1054,7 @@ def bootstrap_tailscale_exit_node_cmd(
 
     if result.auth_url:
         console.print(
-            f"\n[bold yellow]Action required:[/bold yellow] "
+            f"\n[bold]Action required[/bold]   "
             f"Authenticate this node by visiting:\n\n  {result.auth_url}\n"
         )
         console.print(
@@ -834,7 +1066,7 @@ def bootstrap_tailscale_exit_node_cmd(
     else:
         console.print(f"Tailscale IP: [heading]{result.tailscale_ip}[/heading]")
         console.print(
-            f"\n[bold yellow]Action required:[/bold yellow] "
+            f"\n[bold]Action required[/bold]   "
             "Approve the exit node at:\n"
             "  https://login.tailscale.com/admin/machines\n"
             f"  → find [heading]{hostname}[/heading]\n"
@@ -1059,87 +1291,11 @@ def _dispatch(ctx: click.Context, entry: menu.MenuEntry) -> None:
     ctx.invoke(command, **kwargs)
 
 
+def _run_terminal(ctx: click.Context, page: str = "home") -> int:
+    from vpnctl.tui_app import run_app
+
+    return run_app(ctx, page, controls=Controls, inspector=inspect_network, importer=import_profile)
+
+
 def run_menu(ctx: click.Context) -> int:
-    """Drive the tool from an arrow-key menu.
-
-    Every entry invokes the same command a user could have typed, so there is
-    one implementation of each action rather than a menu copy that drifts.
-
-    The navigation stack lives here because dispatch does. menu.select draws
-    one level and reports whether the user chose something, went up, or quit.
-    """
-    try:
-        # A fresh clone has no config, so the menu would open onto a tool with
-        # nothing enabled but the control. Setup first, once.
-        if needs_setup():
-            code = run_setup(console)
-            if code != 0:
-                return code
-            console.print("\n[muted]press any key for the menu[/muted]")
-            with menu.raw_mode():
-                menu.read_key()
-
-        facts = menu_model.snapshot()
-        # One entry per level we have descended into, so leaving a submenu
-        # returns to where the cursor was rather than to the top.
-        stack: list[list[menu.MenuEntry]] = [menu_model.build(facts)]
-        crumbs: list[str] = []
-
-        while True:
-            level = stack[-1]
-            title = " / ".join(["vpnctl", *crumbs])
-            with menu.raw_mode():
-                choice = menu.select(
-                    console,
-                    title,
-                    level,
-                    status=facts.status_line,
-                    allow_back=len(stack) > 1,
-                )
-
-            if choice is None:
-                console.clear()
-                return 0
-            if choice == menu.BACK:
-                stack.pop()
-                crumbs.pop()
-                continue
-
-            entry = level[choice]
-            if entry.is_submenu:
-                stack.append(entry.children)
-                crumbs.append(entry.label)
-                continue
-            if entry.action == "exit":
-                console.clear()
-                return 0
-
-            console.clear()
-            try:
-                _dispatch(ctx, entry)
-            except SystemExit as exc:
-                # A subcommand calling sys.exit must not take the menu with it.
-                if exc.code not in (0, None):
-                    err_console.print(
-                        f"[warn]{entry.action} exited with {exc.code}[/warn]"
-                    )
-            except KeyboardInterrupt:
-                console.print("\n[muted]interrupted[/muted]")
-            except click.Abort:
-                console.print("\n[muted]cancelled[/muted]")
-
-            console.print("\n[muted]press any key to return to the menu[/muted]")
-            with menu.raw_mode():
-                menu.read_key()
-
-            # Free to refresh here, since an action just ran and may well have
-            # changed what the header says.
-            facts = menu_model.snapshot()
-            stack[0] = menu_model.build(facts)
-
-    except menu.NotATerminal:
-        err_console.print(
-            "[bad]vpnctl's menu needs a terminal.[/bad] Run a subcommand "
-            "directly, or see `vpnctl --help`."
-        )
-        return 2
+    return _run_terminal(ctx)
