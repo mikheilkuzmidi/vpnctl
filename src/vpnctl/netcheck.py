@@ -174,6 +174,7 @@ def _tcp_tls(host: str, port: int) -> Check:
     host reachable.
     """
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     try:
