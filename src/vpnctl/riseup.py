@@ -228,6 +228,7 @@ def fetch(provider: str = "riseup") -> Bundle:
     # trust anchor for the very connection that fetches the gateway list and
     # the client certificate writable by any local user.
     context = ssl.create_default_context(cadata=ca_pem)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
         with httpx.Client(timeout=_TIMEOUT, verify=context) as client:
             eip = client.get(f"{api_uri}/{api_version}/config/eip-service.json").json()

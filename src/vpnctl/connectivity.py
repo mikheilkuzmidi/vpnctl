@@ -120,7 +120,9 @@ def sample(
             if proxy:
                 _socks_connect(conn, host, 443)
             tcp_ms = (time.monotonic() - then) * 1000
-            context = context or ssl.create_default_context(cafile=certifi.where())
+            if context is None:
+                context = ssl.create_default_context(cafile=certifi.where())
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
             then = time.monotonic()
             with context.wrap_socket(conn, server_hostname=host) as tls:
                 tls_ms = (time.monotonic() - then) * 1000
