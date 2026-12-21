@@ -48,17 +48,17 @@ def _fake_docker(monkeypatch, *, stdout: str, returncode: int = 0):
 
     monkeypatch.setattr(docker_smoke, "_run", fake_run)
     monkeypatch.setattr(docker_smoke, "_repo_root", lambda: Path("/repo"))
-    monkeypatch.setattr("shutil.which", lambda command: f"/usr/bin/{command}" if command in {"wg", "wg-quick", "docker"} else None)
     # No test may reach the network. Before this was pinned, one of these
     # actually registered a device against Cloudflare's live API.
     monkeypatch.setattr(docker_smoke, "_baseline_egress", lambda: "198.51.100.1")
     return calls
 
 
-def test_a_disabled_provider_is_still_testable(tmp_path, monkeypatch):
-    """enabled governs connecting this machine, not running a container."""
+def test_a_disabled_provider_is_still_testable_without_host_wireguard(tmp_path, monkeypatch):
+    """Docker supplies the WireGuard tools and resolver for a saved custom profile."""
     cfg = _cfg(tmp_path, monkeypatch, enabled=False)
     _fake_docker(monkeypatch, stdout="PUBLIC_IP=203.0.113.10\n")
+    monkeypatch.setattr("shutil.which", lambda command: None)
     result = docker_smoke.run_docker_smoke(cfg)
     assert result.public_ip == "203.0.113.10"
 
