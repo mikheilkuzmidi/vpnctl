@@ -55,13 +55,16 @@ def test_doctor_all_ok(tmp_path, monkeypatch):
     assert "All checks passed" in result.output
 
 
-def test_doctor_missing_warp_cli(tmp_path, monkeypatch):
+def test_doctor_reports_missing_platform_vpn_tool(tmp_path, monkeypatch):
+    from vpnctl.platform import IS_MACOS
+
     _minimal_config(tmp_path, monkeypatch)
     with patch("shutil.which", return_value=None):
         runner = CliRunner()
         result = runner.invoke(main, ["doctor"])
     assert result.exit_code == 1
-    assert "warp-cli" in result.output
+    expected_tool = "warp-cli" if IS_MACOS else "wg-quick"
+    assert expected_tool in result.output
 
 
 def test_status_no_results(tmp_path, monkeypatch):

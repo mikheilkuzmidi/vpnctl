@@ -227,18 +227,24 @@ def run_docker_smoke(
                 "`--provider warp-wireguard` for the free hosted one."
             )
 
-    adapter.prepare()
+    else:
+        adapter.prepare()
+
+    openvpn = provider_id in _OPENVPN_PROVIDERS
+    # A custom profile only needs rendering here. Its executable and resolver
+    # are provided by the container, while render_config validates the key.
+    if openvpn:
+        rendered_config = adapter.render_config()
+    else:
+        rendered_config = adapter.render_config(with_dns=False)
     baseline = _baseline_egress()
 
     repo_root = _repo_root()
     _ensure_image(repo_root, rebuild=rebuild)
 
-    openvpn = provider_id in _OPENVPN_PROVIDERS
-
     with tempfile.TemporaryDirectory(prefix="vpnctl-docker-") as tmpdir:
         if openvpn:
             conf_path = Path(tmpdir) / "openvpn.conf"
-            conf_path.write_text(adapter.render_config())
             entrypoint = ["--entrypoint", "/usr/local/bin/vpnctl-openvpn-smoke"]
             # openvpn installs the provider's resolver itself, so there is
             # nothing for the entrypoint to set.
@@ -247,12 +253,12 @@ def run_docker_smoke(
             conf_path = Path(tmpdir) / "wgsmoke.conf"
             # Without with_dns=False, wg-quick tries resolvconf inside the
             # container and the tunnel never comes up at all.
-            conf_path.write_text(adapter.render_config(with_dns=False))
             entrypoint = []
             # The resolver to install inside the container once the tunnel is
             # up, so DNS is checked rather than merely avoided. It is the
             # provider's own, which is the one a real connection would use.
             env = ["-e", f"SMOKE_DNS={adapter.dns or '1.1.1.1'}"]
+        conf_path.write_text(rendered_config)
         conf_path.chmod(0o600)
 
         run = _run(

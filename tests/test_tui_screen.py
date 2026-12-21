@@ -1,6 +1,9 @@
 import os
 import pty
+import select
 import termios
+from time import monotonic
+from unittest.mock import patch
 
 import pytest
 from rich.cells import cell_len
@@ -97,20 +100,29 @@ def test_canvas_rewrites_changed_rows_and_restores_cursor_and_termios(monkeypatc
     root, slave = pty.openpty()
     before = termios.tcgetattr(slave)
     os.set_blocking(root, False)
+
+    def read_until(*markers):
+        output = bytearray()
+        deadline = monotonic() + 1
+        while not all(marker in output for marker in markers):
+            readable, _, _ = select.select([root], [], [], max(0, deadline - monotonic()))
+            assert readable, f"Expected {markers!r} in terminal output {output!r}"
+            output.extend(os.read(root, 32768))
+        return output
+
     with os.fdopen(os.dup(slave)) as reader, os.fdopen(os.dup(slave), "w") as writer:
         def session():
             with Terminal(reader, writer) as screen:
                 assert not termios.tcgetattr(slave)[3] & termios.ECHO
                 frame = layout(VIEWS[0], 80, 24)
                 screen.show(frame, (80, 24))
-                first = os.read(root, 32768)
-                assert b"\x1b[?25l" in first and b"\x1b[?1049h" in first
+                first = read_until(b"\x1b[?25l", b"\x1b[?1049h", b"Connected")
                 assert b"\x1b[30m" not in first and b"\x1b[32m" not in first
-                screen.show(frame, (80, 24))
-                with pytest.raises(BlockingIOError):
-                    os.read(root, 32768)
+                with patch.object(screen, "_write", wraps=screen._write) as write:
+                    screen.show(frame, (80, 24))
+                    write.assert_not_called()
                 screen.show(layout(VIEWS[0], 46, 8), (46, 8))
-                assert b"\x1b[2J" in os.read(root, 32768)
+                read_until(b"\x1b[2J")
                 if exit_with_error:
                     raise RuntimeError("simulate a failed provider")
         if exit_with_error:
@@ -118,8 +130,7 @@ def test_canvas_rewrites_changed_rows_and_restores_cursor_and_termios(monkeypatc
                 session()
         else:
             session()
-        finished = os.read(root, 32768)
-        assert b"\x1b[?2004l" in finished and b"\x1b[?1049l" in finished and b"\x1b[?25h" in finished
+        read_until(b"\x1b[?2004l", b"\x1b[?1049l", b"\x1b[?25h")
         after = termios.tcgetattr(slave)
         # Darwin marks pending input internally when it restores canonical mode.
         pending = getattr(termios, "PENDIN", 0)
