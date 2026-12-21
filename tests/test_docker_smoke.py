@@ -48,6 +48,7 @@ def _fake_docker(monkeypatch, *, stdout: str, returncode: int = 0):
 
     monkeypatch.setattr(docker_smoke, "_run", fake_run)
     monkeypatch.setattr(docker_smoke, "_repo_root", lambda: Path("/repo"))
+    monkeypatch.setattr("shutil.which", lambda command: f"/usr/bin/{command}" if command in {"wg", "wg-quick", "docker"} else None)
     # No test may reach the network. Before this was pinned, one of these
     # actually registered a device against Cloudflare's live API.
     monkeypatch.setattr(docker_smoke, "_baseline_egress", lambda: "198.51.100.1")
